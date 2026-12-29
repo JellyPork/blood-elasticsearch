@@ -1,0 +1,82 @@
+namespace es
+
+/// Any encodable value as JSON, to build a query with.
+pub fn json<T: std.Json>(x: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode<T>(x)) ?? .Null
+}
+
+/// `{key: value}`.
+pub fn object(key: str, value: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push(key, value)
+    o.finish()
+}
+
+pub fn match_all() -> std.json.Value { object("match_all", std.json.object().finish()) }
+
+/// Documents whose `field` has words of `text`, best first.
+pub fn match_text(field: str, text: str) -> std.json.Value { object("match", object(field, json(text))) }
+
+/// The words of `text`, together and in order.
+pub fn phrase(field: str, text: str) -> std.json.Value { object("match_phrase", object(field, json(text))) }
+
+/// The exact value. For text, use a `keyword` field.
+pub fn term<T: std.Json>(field: str, value: T) -> std.json.Value { object("term", object(field, object("value", json(value)))) }
+
+/// Any of the exact values.
+pub fn terms<T: std.Json>(field: str, values: [T]) -> std.json.Value {
+    let list: Vec<std.json.Value> = []
+    for v in values { list.push(json(v)) }
+    object("terms", object(field, json(list)))
+}
+
+pub fn prefix(field: str, start: str) -> std.json.Value { object("prefix", object(field, object("value", json(start)))) }
+
+pub fn exists(field: str) -> std.json.Value { object("exists", object("field", json(field))) }
+
+pub fn ids(values: [str]) -> std.json.Value {
+    let list: Vec<std.json.Value> = []
+    for v in values { list.push(json(v)) }
+    object("ids", object("values", json(list)))
+}
+
+/// Limits for [[range]], as in `es.range("price", gte: .Some(es.json(10)))`.
+pub struct Limits {
+    pub gt: Option<std.json.Value> = .None,
+    pub gte: Option<std.json.Value> = .None,
+    pub lt: Option<std.json.Value> = .None,
+    pub lte: Option<std.json.Value> = .None,
+}
+
+pub fn range(field: str, limits: Limits) -> std.json.Value {
+    let o = std.json.object()
+    if limits.gt is .Some(v) { o.push("gt", v) }
+    if limits.gte is .Some(v) { o.push("gte", v) }
+    if limits.lt is .Some(v) { o.push("lt", v) }
+    if limits.lte is .Some(v) { o.push("lte", v) }
+    object("range", object(field, o.finish()))
+}
+
+/// Joins queries.
+pub struct Bool {
+    /// All of these, and they count for the score.
+    pub must: Vec<std.json.Value> = [],
+    /// All of these, without a score. The server can cache them.
+    pub filter: Vec<std.json.Value> = [],
+    /// These raise the score. Without `must` or `filter`, at least one has to match.
+    pub should: Vec<std.json.Value> = [],
+    pub must_not: Vec<std.json.Value> = [],
+}
+
+pub fn Bool.query(b: Bool) -> std.json.Value {
+    let o = std.json.object()
+    if b.must.len() > 0 { o.push("must", json(b.must)) }
+    if b.filter.len() > 0 { o.push("filter", json(b.filter)) }
+    if b.should.len() > 0 { o.push("should", json(b.should)) }
+    if b.must_not.len() > 0 { o.push("must_not", json(b.must_not)) }
+    object("bool", o.finish())
+}
+
+pub fn asc(field: str) -> std.json.Value { object(field, object("order", json("asc"))) }
+
+pub fn desc(field: str) -> std.json.Value { object(field, object("order", json("desc"))) }

@@ -1,0 +1,165 @@
+namespace es
+
+/// What to search for. The default is every document, ten at a time.
+pub struct Search {
+    pub query: Option<std.json.Value> = .None,
+    pub from: u64 = 0,
+    pub size: u64 = 10,
+    /// Made with [[asc]] and [[desc]]. By default the best match comes first.
+    pub sort: Vec<std.json.Value> = [],
+    /// Continues after the hit that had this `sort`.
+    pub after: Vec<std.json.Value> = [],
+    /// Which fields of each document to bring. By default, all of them.
+    pub fields: Option<Vec<str>> = .None,
+    pub aggs: Option<std.json.Value> = .None,
+    /// Counts every match. By default the server stops at 10,000.
+    pub exact_total: bool = false,
+    /// Other members of the request, such as `highlight`.
+    pub more: Vec<(str, std.json.Value)> = [],
+}
+
+/// The request's body.
+pub fn Search.body(s: Search) -> std.json.Value {
+    let o = std.json.object()
+    if s.query is .Some(q) { o.push("query", q) }
+    if s.from > 0 { o.push("from", .from_u64(s.from)) }
+    o.push("size", .from_u64(s.size))
+    if s.sort.len() > 0 { o.push("sort", json(s.sort)) }
+    if s.after.len() > 0 { o.push("search_after", json(s.after)) }
+    if s.fields is .Some(f) { o.push("_source", json(f)) }
+    if s.aggs is .Some(a) { o.push("aggs", a) }
+    if s.exact_total { o.push("track_total_hits", .Bool { value: true }) }
+    for m in s.more { o.push(m.0, m.1) }
+    o.finish()
+}
+
+pub struct Hit<T> {
+    pub index: str,
+    pub id: str,
+    /// `None` when the results are sorted by something else.
+    pub score: Option<f64>,
+    pub source: T,
+    /// Pass it as [[Search]]'s `after` to continue from here.
+    pub sort: Vec<std.json.Value>,
+    pub highlight: Option<std.json.Value>,
+}
+
+pub struct Found<T> {
+    pub hits: Vec<Hit<T>>,
+    /// How many documents match.
+    pub total: u64,
+    /// `false` when there are more than `total`.
+    pub total_is_exact: bool,
+    pub aggs: Option<std.json.Value>,
+    pub took_ms: u64,
+    /// The server ran out of time, or part of the index didn't answer: some results are missing.
+    pub partial: bool,
+}
+
+priv struct Page<T> {
+    found: Found<T>,
+    scroll: Option<str>,
+}
+
+priv fn read_hit<T: std.Json>(c: std.json.Cursor) -> Hit<T> fails { Error, std.json.Bad } {
+    let hit = Hit<T> {
+        index: c.str_or("_index", "")?,
+        id: c.str_or("_id", "")?,
+        score: c.opt_f64("_score")?,
+        source: source_of<T>(c.raw()?)?,
+        sort: [],
+        highlight: .None,
+    }
+    if c.opt_field("sort")? is .Some(s) { hit.sort = s.decode<Vec<std.json.Value>>()? }
+    if c.opt_field("highlight")? is .Some(h) { hit.highlight = .Some(h.decode<std.json.Value>()?) }
+    hit
+}
+
+priv fn read_page<T: std.Json>(body: str) -> Page<T> fails { Error, std.json.Bad } {
+    let raw = std.bytes.of_str(body)
+    let c = std.json.Cursor.new(raw.view_of())
+    let outer = c.field("hits")?
+    let found = Found<T> { hits: [], total: 0, total_is_exact: false, aggs: .None, took_ms: c.u64_or("took", 0)?, partial: c.bool_or("timed_out", false)? }
+    if c.opt_field("_shards")? is .Some(s) && s.u64_or("failed", 0)? > 0 { found.partial = true }
+    if outer.opt_field("total")? is .Some(t) {
+        found.total = t.field("value")?.as_u64()?
+        found.total_is_exact = t.field("relation")?.as_str()? == "eq"
+    }
+    if c.opt_field("aggregations")? is .Some(a) { found.aggs = .Some(a.decode<std.json.Value>()?) }
+    let list = outer.field("hits")?
+    while list.next_elem()? is .Some(h) { found.hits.push(read_hit<T>(h)?) }
+    Page { found, scroll: c.opt_str("_scroll_id")? }
+}
+
+priv fn page<T: std.Json>(body: str) -> Page<T> fails { Error } {
+    read_page<T>(body) catch {
+        std.json.Bad { .. } => fail Error.BadReply { reason: "not the result of a search" }
+        _ => ?
+    }
+}
+
+/// `index` can be several names separated by commas, or a pattern. `T` is the type of the
+/// documents; with `std.json.Value` any document fits.
+pub fn Client.search<T: std.Json>(c: Client, index: str, search: Search = Search {}) -> Found<T>
+    needs { http.Client } fails { Error }
+{
+    page<T>(call(c, .Post, "/${indexes(index)?}/_search", search.body().encode())?)?.found
+}
+
+/// How many documents match.
+pub fn Client.count(c: Client, index: str, query: Option<std.json.Value> = .None) -> u64 needs { http.Client } fails { Error } {
+    let q = if query is .Some(q) { q.clone() } else { match_all() }
+    let v = parse(call(c, .Post, "/${indexes(index)?}/_count", object("query", q).encode())?)?
+    let .Some(n) = num_of(v, "count") else { fail Error.BadReply { reason: "no count" } }
+    n
+}
+
+/// Reads every match in pages, as they were when it started. The server keeps resources for it
+/// until [[Scan.close]], or until a minute passes without asking for a page.
+pub linear struct Scan<T> {
+    priv client: Client,
+    priv scroll: Option<str>,
+    priv ready: Option<Vec<Hit<T>>>,
+}
+
+/// `search.size` is the size of a page, up to 10,000. Without `sort` it goes in the order that is
+/// fastest for the server.
+pub fn Client.scan<T: std.Json + std.Storable>(c: Client, index: str, search: Search = Search { size: 1000 }) -> Scan<T>
+    needs { http.Client } fails { Error }
+{
+    if search.from > 0 || search.after.len() > 0 || search.size == 0 { fail Error.BadArgument { reason: "a scan needs a size, and can't have `from` or `after`" } }
+    let s = search.clone()
+    if s.sort.len() == 0 { s.sort.push(json("_doc")) }
+    let first = page<T>(call(c, .Post, "/${indexes(index)?}/_search?scroll=1m", s.body().encode())?)?
+    let partial = first.found.partial
+    let scan = Scan<T> { client: c.clone(), scroll: first.scroll, ready: .Some(first.found.hits) }
+    if partial {
+        Scan.close(move scan)
+        fail Error.BadReply { reason: "part of the index didn't answer" }
+    }
+    scan
+}
+
+/// The next page, or `None` at the end.
+pub fn Scan.next<T: std.Json + std.Storable>(mut s: Scan<T>) -> Option<Vec<Hit<T>>> needs { http.Client } fails { Error } {
+    if s.ready.take() is .Some(hits) {
+        if hits.len() > 0 { return .Some(hits) }
+        return .None
+    }
+    let .Some(id) = s.scroll else { return .None }
+    let body = "{\"scroll\":\"1m\",\"scroll_id\":${std.json.encode(id)}}"
+    let next = page<T>(call(s.client, .Post, "/_search/scroll", body)?)?
+    // A page with holes would look like a complete one.
+    if next.found.partial { fail Error.BadReply { reason: "part of the index didn't answer" } }
+    if next.scroll is .Some(id) { s.scroll = .Some(id) }
+    if next.found.hits.len() == 0 { return .None }
+    .Some(next.found.hits)
+}
+
+/// Frees what the server kept. If this fails, the server does it by itself after a minute.
+pub fn Scan.close<T>(move s: Scan<T>) needs { http.Client } {
+    let Scan { client, scroll, ready: _ } = move s
+    if scroll is .Some(id) {
+        let _ = send(client, .Delete, "/_search/scroll", "{\"scroll_id\":${std.json.encode(id)}}", "application/json") ?? Reply { status: 0, body: "" }
+    }
+}

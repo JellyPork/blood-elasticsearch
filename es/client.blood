@@ -1,0 +1,203 @@
+namespace es
+
+/// How a [[Client]] proves who it is.
+pub enum Auth {
+    None,
+    Basic { user: str, password: str },
+    /// The `encoded` field of the server's answer when the key was created.
+    ApiKey { key: str },
+    Bearer { token: str },
+}
+
+pub struct Options {
+    pub auth: Auth = .None,
+    pub timeout: http.ClientTimeout = http.ClientTimeout.default(),
+    /// A longer answer is an error.
+    pub max_response_bytes: u64 = 67_108_864,
+}
+
+pub enum Error {
+    /// The server said no. `kind` is its name for the error, such as `index_not_found_exception`.
+    Server { status: u16, kind: str, reason: str, body: str },
+    /// The request failed on the way.
+    Transport { cause: http.ClientError },
+    /// The server's answer is not what this call expects.
+    BadReply { reason: str },
+    /// Nothing was sent, because the arguments make no sense.
+    BadArgument { reason: str },
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Server { status, kind, reason, .. } => s.push("server answered $status: $kind: $reason")
+            .Transport { cause } => s.push(cause.describe())
+            .BadReply { reason } => s.push("unexpected answer: $reason")
+            .BadArgument { reason } => s.push(reason)
+        }
+    }
+}
+
+/// The address and credentials of a server. It holds no connection: that is up to the
+/// `http.Client` you provide.
+pub struct Client {
+    priv base: str,
+    priv auth: Option<str>,
+    priv timeout: http.ClientTimeout,
+    priv max_response_bytes: u64,
+}
+
+/// `url` is `https://host:9200`, with a path if the server is behind one.
+pub fn Client.new(url: str, options: Options = Options {}) -> Client fails { Error } {
+    let u = http.parse_url(url) catch { http.BadUrl { .. } => fail Error.BadArgument { reason: "invalid server address" } }
+    if url.contains("?") || url.contains("#") { fail Error.BadArgument { reason: "the server address can't have a query" } }
+    // The address appears in error messages, so a password can't be part of it.
+    if url.contains("@") || u.host.len() == 0 { fail Error.BadArgument { reason: "pass the user and password in `auth`, outside the address" } }
+    let base = url.clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    let auth: Option<str> = match options.auth {
+        .None => .None
+        .Basic { user, password } => {
+            if user.contains(":") { fail Error.BadArgument { reason: "a user name can't have a colon" } }
+            let pair = "$user:$password"
+            .Some("Basic ${std.enc.base64_str(std.bytes.of_str(pair), .Standard)}")
+        }
+        .ApiKey { key } => .Some("ApiKey $key")
+        .Bearer { token } => .Some("Bearer $token")
+    }
+    if auth is .Some(a) && !http.is_valid_header("Authorization", a) { fail Error.BadArgument { reason: "the credentials have a character that a header can't carry" } }
+    Client { base, auth, timeout: options.timeout, max_response_bytes: options.max_response_bytes }
+}
+
+pub struct Reply {
+    pub status: u16,
+    pub body: str,
+}
+
+/// Sends any request, for what this package has no function for. `path` starts with `/` and is
+/// already encoded, and an empty `body` sends none. Every status comes back as a [[Reply]], errors included.
+pub fn Client.request(c: Client, method: http.Method, path: str, body: str = "") -> Reply
+    needs { http.Client } fails { Error }
+{
+    send(c, method, path, body, "application/json")?
+}
+
+priv fn send(c: Client, method: http.Method, path: str, body: str, kind: str) -> Reply
+    needs { http.Client } fails { Error }
+{
+    if !path.starts_with("/") { fail Error.BadArgument { reason: "a path starts with /" } }
+    let r = http.ClientRequest.new(method, "${c.base}$path").with_timeout(c.timeout).with_max_response_bytes(c.max_response_bytes)
+    if c.auth is .Some(a) { r = r.with_header("Authorization", a) catch { _ => fail Error.BadArgument { reason: "invalid credentials" } } }
+    if body.len() > 0 {
+        r = r.with_text_body(body).with_header("Content-Type", kind) catch { _ => fail Error.BadArgument { reason: "invalid content type" } }
+    }
+    let got = http.Client.execute(r) catch { e => fail Error.Transport { cause: e } }
+    let text = got.text() catch { e => fail Error.Transport { cause: e } }
+    Reply { status: got.status, body: text }
+}
+
+/// Sends and turns any status outside 200 to 299 into an error.
+priv fn call(c: Client, method: http.Method, path: str, body: str = "") -> str
+    needs { http.Client } fails { Error }
+{
+    let r = send(c, method, path, body, "application/json")?
+    if r.status < 200 || r.status > 299 { fail server_error(r) }
+    r.body
+}
+
+/// Reads `{"error": {"type", "reason", "root_cause"}}`, or whatever else came.
+priv fn server_error(r: Reply) -> Error {
+    let kind = "unknown"
+    let reason = "no details"
+    let v = std.json.Value.parse(r.body) ?? .Null
+    if v.get_view("error") is .Some(e) {
+        if e.as_str() is .Some(text) { reason = text }
+        if text_of(e, "type") is .Some(t) { kind = t }
+        if text_of(e, "reason") is .Some(t) { reason = t }
+        // "all shards failed" says nothing: the cause is one level down.
+        if e.get_view("root_cause") is .Some(list) && list.at_view(0) is .Some(first) && text_of(first, "reason") is .Some(t) {
+            if t != reason { reason = "$reason: $t" }
+        }
+    }
+    Error.Server { status: r.status, kind, reason, body: r.body.clone() }
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> Option<str> { v.get_view(key)?.as_str() }
+
+/// One part of a path. Dots are encoded too when they are all there is, or they would climb.
+priv fn segment(x: str) -> str {
+    if x == "." { return "%2E" }
+    if x == ".." { return "%2E%2E" }
+    let s = ""
+    std.url.encode_component(mut s, x)
+    s
+}
+
+/// The name of one index. Empty names, patterns and lists would reach more than that.
+priv fn one_index(name: str) -> str fails { Error } {
+    if name.len() == 0 || name == "_all" || name == "." || name == ".." || name.contains("*") || name.contains(",") || name.starts_with("-") || name.starts_with("<") {
+        fail Error.BadArgument { reason: "this call needs the name of one index, and got \"$name\"" }
+    }
+    segment(name)
+}
+
+/// One index, several separated by commas, or a pattern.
+priv fn indexes(names: str) -> str fails { Error } {
+    if names.len() == 0 { fail Error.BadArgument { reason: "missing index: use \"*\" for all of them" } }
+    segment(names)
+}
+
+priv fn one_id(id: str) -> str fails { Error } {
+    if id.len() == 0 { fail Error.BadArgument { reason: "empty document id" } }
+    segment(id)
+}
+
+priv fn parse(body: str) -> std.json.Value fails { Error } {
+    std.json.Value.parse(body) catch { _ => fail Error.BadReply { reason: "not JSON" } }
+}
+
+pub struct Info {
+    pub name: str,
+    pub cluster: str,
+    pub version: str,
+    /// `true` for OpenSearch, `false` for Elasticsearch.
+    pub opensearch: bool,
+}
+
+pub fn Client.info(c: Client) -> Info needs { http.Client } fails { Error } {
+    let v = parse(call(c, .Get, "/")?)?
+    let .Some(version) = v.get_view("version") else { fail Error.BadReply { reason: "no version" } }
+    let .Some(number) = text_of(version, "number") else { fail Error.BadReply { reason: "no version" } }
+    Info {
+        name: text_of(v, "name") ?? "",
+        cluster: text_of(v, "cluster_name") ?? "",
+        version: number,
+        opensearch: (text_of(version, "distribution") ?? "") == "opensearch",
+    }
+}
+
+/// `body` holds `settings`, `mappings` and `aliases`, all optional.
+pub fn Client.create_index(c: Client, index: str, body: Option<std.json.Value> = .None) needs { http.Client } fails { Error } {
+    let _ = call(c, .Put, "/${one_index(index)?}", if body is .Some(b) { b.encode() } else { "{}" })?
+}
+
+pub fn Client.index_exists(c: Client, index: str) -> bool needs { http.Client } fails { Error } {
+    let r = c.request(.Head, "/${one_index(index)?}")?
+    if r.status == 404 { return false }
+    if r.status != 200 { fail server_error(r) }
+    true
+}
+
+/// Deletes the index with all its documents. Returns `false` if there was none.
+pub fn Client.delete_index(c: Client, index: str) -> bool needs { http.Client } fails { Error } {
+    let r = c.request(.Delete, "/${one_index(index)?}")?
+    if r.status == 200 { return true }
+    let e = server_error(r)
+    if e is .Server { kind, .. } && kind == "index_not_found_exception" { return false }
+    fail e
+}
+
+/// Makes everything written so far visible to searches.
+pub fn Client.refresh(c: Client, index: str) needs { http.Client } fails { Error } {
+    let _ = call(c, .Post, "/${indexes(index)?}/_refresh")?
+}

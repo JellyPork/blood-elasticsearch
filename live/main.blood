@@ -1,0 +1,153 @@
+/// Runs the whole client against a real server: `es-live URL [USER PASSWORD]`. It creates and
+/// deletes only the index `es-live-test`.
+namespace es_live
+
+@derive(std.Json, Eq, Show)
+struct Book { title: str, year: u64, tags: Vec<str> = [], note: Option<str> = .None }
+
+@derive(std.Json)
+struct Title { title: str }
+
+const INDEX: str = "es-live-test"
+
+priv fn check(ok: bool, what: str) needs { std.sys.Stdio, std.sys.Process } {
+    if !ok {
+        std.sys.Stdio.eprintln("FAILED: $what")
+        std.sys.Process.exit(1)
+    }
+    std.sys.Stdio.eprintln("ok $what")
+}
+
+priv fn book(n: u64) -> Book { Book { title: "Book $n", year: 1900 + n % 120, tags: ["n${n % 3}"] } }
+
+priv fn run(c: es.Client) needs { http.Client, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { es.Error } {
+    let info = c.info()?
+    std.sys.Stdio.eprintln("${info.cluster} ${info.version} opensearch=${info.opensearch}")
+    let _ = c.delete_index(INDEX)?
+    check(!c.index_exists(INDEX)?, "no index yet")
+    check(!c.delete_index(INDEX)?, "deleting a missing index")
+    let missing = Option<es.Error>.None
+    let _ = c.get<Book>(INDEX, "1") catch { e => { missing = .Some(e); Option<es.Doc<Book>>.None } }
+    check(missing is .Some(.Server { status: 404, .. }), "reading from a missing index is an error")
+
+    c.create_index(INDEX, .Some(es.object("mappings", es.object("properties", es.json(std.json.Value.parse(r#"{"title":{"type":"text"},"year":{"type":"integer"},"tags":{"type":"keyword"}}"#) ?? .Null)))))?
+    check(c.index_exists(INDEX)?, "create index")
+
+    let odd = "a/b ?#%2F ñ 漢+&=\"\\"
+    let dune = Book { title: "Dune \"é\" \\ \n 漢", year: 1965, tags: ["sf", "sand"], note: .Some("x") }
+    let w = c.put(INDEX, odd, dune)?
+    check(w.outcome == .Created && w.version == 1 && w.id == odd, "put with an id full of symbols")
+    let .Some(d) = c.get<Book>(INDEX, odd)? else { check(false, "get"); return }
+    check(d.source == dune && d.version == 1, "get gives back the same document")
+    check(c.get<Book>(INDEX, "nope")? is .None, "get of a missing document")
+    for id in [".", "..", "_x", "%", "a b"] {
+        c.put(INDEX, id, dune)?
+        check(c.get<Book>(INDEX, id)? is .Some(_), "id \"$id\"")
+        check(c.delete(INDEX, id)?, "delete \"$id\"")
+    }
+    check(!c.delete(INDEX, "nope")?, "delete of a missing document")
+
+    let up = c.update(INDEX, odd, Title { title: "Dune" })?
+    check(up.outcome == .Updated && up.version == 2, "update")
+    let .Some(d2) = c.get<Book>(INDEX, odd)? else { check(false, "get"); return }
+    check(d2.source.title == "Dune" && d2.source.year == 1965, "update keeps the other fields")
+    check(c.update(INDEX, odd, Title { title: "Dune" })?.outcome == .Unchanged, "update without changes")
+
+    let status: u16 = 0
+    try { let _ = c.put(INDEX, odd, dune, if_match: .Some((d.seq_no, d.primary_term)))? } catch { e => { if e is .Server { status: s, .. } { status = s } } }
+    check(status == 409, "write over a newer version is refused")
+    c.put(INDEX, odd, dune, if_match: .Some((d2.seq_no, d2.primary_term)))?
+    check(true, "write over the version that was read")
+    status = 0
+    try { let _ = c.create(INDEX, odd, dune)? } catch { e => { if e is .Server { status: s, .. } { status = s } } }
+    check(status == 409, "create over an existing document is refused")
+    let added = c.add(INDEX, dune, refresh: .Wait)?
+    check(added.id.len() > 0 && c.delete(INDEX, added.id, refresh: .Now)?, "add, and visible after waiting")
+
+    let b = es.Bulk.new()
+    for n in 0u64..2500 { b.put(INDEX, "b$n", book(n))? }
+    b.create(INDEX, "b7", book(7))?
+    b.update(INDEX, "ghost", Title { title: "x" })?
+    b.delete(INDEX, "b2499")?
+    let r = c.bulk(b, .Now)?
+    check(r.written.len() == 2503 && r.failures.len() == 2, "bulk reports each write")
+    check(r.failures[0].at == 2500 && r.failures[0].status == 409 && r.failures[1].at == 2501 && r.failures[1].status == 404, "bulk failures say which and why")
+
+    check(c.count(INDEX)? == 2500, "count")
+    check(c.count(INDEX, .Some(es.term("tags", "n1")))? == 833, "count of a query")
+    let f = c.search<Book>(INDEX, query: .Some(es.match_text("title", "dune")))?
+    check(f.total == 1 && f.total_is_exact && f.hits[0].id == odd && f.hits[0].source == dune && f.hits[0].score is .Some(_), "search text")
+    let q = es.Bool { must: [es.range("year", gte: .Some(es.json(1950u64)), lt: .Some(es.json(1960u64)))], must_not: [es.term("tags", "n0")] }.query()
+    let g = c.search<Book>(INDEX, query: .Some(q.clone()), sort: [es.desc("year"), es.asc("tags")], size: 5, aggs: .Some(es.object("t", es.object("terms", es.object("field", es.json("tags"))))))?
+    check(g.hits.len() == 5 && g.hits[0].source.year == 1959 && g.hits[0].sort.len() == 2 && g.aggs is .Some(_), "bool, range, sort and aggs")
+    let h = c.search<Book>(INDEX, query: .Some(q), sort: [es.desc("year"), es.asc("tags")], size: 5, after: g.hits[4].sort.clone())?
+    check(h.hits.len() == 5 && h.hits[0].id != g.hits[4].id, "search after")
+    let t = c.search<Title>(INDEX, query: .Some(es.ids(["b1", "b2"])), fields: .Some(["title"]))?
+    check(t.total == 2, "ids and only some fields")
+    let n = c.search<std.json.Value>(INDEX, size: 1, more: [("_source", .Bool { value: false })])?
+    check(n.hits[0].source.is_null(), "no source")
+    let bad = ""
+    let _ = c.count(INDEX, .Some(es.object("nonsense", .Null))) catch { e => { bad = std.text.show(e); 0u64 } }
+    check(bad.contains("nonsense"), "a wrong query is explained: $bad")
+
+    let seen: Map<str, bool> = Map.new()
+    let pages: u64 = 0
+    let s = c.scan<Book>(INDEX, size: 700)?
+    defer s.close()
+    while s.next()? is .Some(hits) {
+        pages += 1
+        for x in hits { seen.insert(x.id.clone(), true) }
+    }
+    check(seen.len() == 2500 && pages == 4, "scan reads every document once")
+    many(c)?
+    check(c.delete_index(INDEX)?, "delete index")
+}
+
+/// Writes 100,000 more documents and reads all of them.
+priv fn many(c: es.Client) needs { http.Client, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { es.Error } {
+    let start = std.sys.Clock.now()
+    let b = es.Bulk.new()
+    for n in 0u64..100_000 {
+        b.put(INDEX, "m$n", book(n))?
+        if b.bytes() > 5_000_000 || n == 99_999 {
+            check(c.bulk(b)?.failures.len() == 0, "bulk of ${b.len()} documents, ${b.bytes()} bytes")
+            b = es.Bulk.new()
+        }
+    }
+    let stored = std.sys.Clock.now()
+    c.refresh(INDEX)?
+    let total: u64 = 0
+    let s = c.scan<Book>(INDEX, size: 10_000)?
+    defer s.close()
+    while s.next()? is .Some(hits) { total += hits.len() }
+    check(total == 102_500, "scan of $total documents")
+    std.sys.Stdio.eprintln("wrote in ${(stored - start) / 1_000_000} ms, read in ${(std.sys.Clock.now() - stored) / 1_000_000} ms")
+}
+
+/// Creates an API key, uses it and revokes it. Only for servers with a user.
+priv fn api_key(c: es.Client, url: str) needs { http.Client, std.sys.Stdio, std.sys.Process } fails { es.Error } {
+    let r = c.request(.Post, "/_security/api_key", r#"{"name":"es-live","expiration":"5m"}"#)?
+    let v = std.json.Value.parse(r.body) ?? .Null
+    let key = if v.get_view("encoded") is .Some(k) { k.as_str() ?? "" } else { "" }
+    let with_key = es.Client.new(url, auth: .ApiKey { key })?
+    check(with_key.info()?.version.len() > 0, "API key")
+    let _ = c.request(.Delete, "/_security/api_key", r#"{"name":"es-live"}"#)?
+    let status: u16 = 0
+    let anyone = es.Client.new(url)?
+    let _ = anyone.count("*") catch { e => { if e is .Server { status: s, .. } { status = s }; 0u64 } }
+    check(status == 401, "no credentials")
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } {
+        let a = std.os.args()
+        let auth = if a.len() > 2 { es.Auth.Basic { user: a[1].clone(), password: a[2].clone() } } else { es.Auth.None }
+        try {
+            let c = es.Client.new(a[0], auth: auth)?
+            run(c)?
+            if a.len() > 2 { api_key(c, a[0])? }
+        } catch {
+            e => check(false, std.text.show(e))
+        }
+    }
+}

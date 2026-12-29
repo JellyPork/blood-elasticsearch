@@ -1,0 +1,253 @@
+namespace es
+
+/// When a write becomes visible to searches. Reading by id sees it at once.
+@derive(Copy, Eq, Show)
+pub enum Refresh {
+    /// At the server's next periodic refresh, a second by default.
+    Later,
+    /// Before the call returns, by refreshing right away. Costly if done often.
+    Now,
+    /// Before the call returns, by waiting for the periodic refresh.
+    Wait,
+}
+
+pub struct WriteOptions {
+    pub refresh: Refresh = .Later,
+    pub routing: Option<str> = .None,
+    /// Writes only if the document still has this `(seq_no, primary_term)`. If it changed, the
+    /// error is a [[Error.Server]] with status 409.
+    pub if_match: Option<(u64, u64)> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outcome { Created, Updated, Deleted, Unchanged, NotFound }
+
+@derive(Eq, Show)
+pub struct Written {
+    pub id: str,
+    pub outcome: Outcome,
+    pub version: u64,
+    pub seq_no: u64,
+    pub primary_term: u64,
+}
+
+/// A stored document.
+pub struct Doc<T> {
+    pub id: str,
+    pub source: T,
+    pub version: u64,
+    pub seq_no: u64,
+    pub primary_term: u64,
+}
+
+priv fn outcome_of(name: str) -> Option<Outcome> {
+    match name {
+        "created" => .Some(.Created)
+        "updated" => .Some(.Updated)
+        "deleted" => .Some(.Deleted)
+        "noop" => .Some(.Unchanged)
+        "not_found" => .Some(.NotFound)
+        _ => .None
+    }
+}
+
+priv fn num_of(v: std.json.Value, key: str) -> Option<u64> { v.get_view(key)?.as_u64() }
+
+priv fn read_written(v: std.json.Value) -> Option<Written> {
+    .Some(Written {
+        id: text_of(v, "_id")?,
+        outcome: outcome_of(text_of(v, "result")?)?,
+        version: num_of(v, "_version")?,
+        seq_no: num_of(v, "_seq_no")?,
+        primary_term: num_of(v, "_primary_term")?,
+    })
+}
+
+priv fn written(body: str) -> Written fails { Error } {
+    let .Some(w) = read_written(parse(body)?) else { fail Error.BadReply { reason: "not the result of a write" } }
+    w
+}
+
+priv fn write_query(o: WriteOptions) -> str {
+    let s = match o.refresh {
+        .Later => "?refresh=false"
+        .Now => "?refresh=true"
+        .Wait => "?refresh=wait_for"
+    }
+    if o.routing is .Some(r) { s.push("&routing=${segment(r)}") }
+    if o.if_match is .Some(m) { s.push("&if_seq_no=${m.0}&if_primary_term=${m.1}") }
+    s
+}
+
+/// Stores `doc` as `id`, over any document that was there.
+pub fn Client.put<T: std.Json>(c: Client, index: str, id: str, doc: T, options: WriteOptions = WriteOptions {}) -> Written
+    needs { http.Client } fails { Error }
+{
+    written(call(c, .Put, "/${one_index(index)?}/_doc/${one_id(id)?}${write_query(options)}", std.json.encode<T>(doc))?)?
+}
+
+/// Stores `doc` and lets the server choose the id. If this fails on the way, the document may be
+/// stored anyway, so trying again can store it twice.
+pub fn Client.add<T: std.Json>(c: Client, index: str, doc: T, options: WriteOptions = WriteOptions {}) -> Written
+    needs { http.Client } fails { Error }
+{
+    written(call(c, .Post, "/${one_index(index)?}/_doc${write_query(options)}", std.json.encode<T>(doc))?)?
+}
+
+/// Stores `doc` as `id` only if there is none. If there is, the error is a [[Error.Server]] with
+/// status 409.
+pub fn Client.create<T: std.Json>(c: Client, index: str, id: str, doc: T, options: WriteOptions = WriteOptions {}) -> Written
+    needs { http.Client } fails { Error }
+{
+    written(call(c, .Put, "/${one_index(index)?}/_create/${one_id(id)?}${write_query(options)}", std.json.encode<T>(doc))?)?
+}
+
+/// Changes only the fields that `partial` has. A missing document is an error.
+pub fn Client.update<T: std.Json>(c: Client, index: str, id: str, partial: T, options: WriteOptions = WriteOptions {}) -> Written
+    needs { http.Client } fails { Error }
+{
+    let body = "{\"doc\":${std.json.encode<T>(partial)}}"
+    written(call(c, .Post, "/${one_index(index)?}/_update/${one_id(id)?}${write_query(options)}", body)?)?
+}
+
+/// Returns `false` if there was no such document.
+pub fn Client.delete(c: Client, index: str, id: str, options: WriteOptions = WriteOptions {}) -> bool
+    needs { http.Client } fails { Error }
+{
+    let r = send(c, .Delete, "/${one_index(index)?}/_doc/${one_id(id)?}${write_query(options)}", "", "application/json")?
+    if r.status == 404 && text_of(parse(r.body)?, "result") == .Some("not_found") { return false }
+    if r.status != 200 { fail server_error(r) }
+    true
+}
+
+/// `None` if there is no such document. A missing index is an error.
+pub fn Client.get<T: std.Json>(c: Client, index: str, id: str, routing: Option<str> = .None) -> Option<Doc<T>>
+    needs { http.Client } fails { Error }
+{
+    let path = "/${one_index(index)?}/_doc/${one_id(id)?}"
+    if routing is .Some(r) { path.push("?routing=${segment(r)}") }
+    let r = send(c, .Get, path, "", "application/json")?
+    let v = std.json.Value.parse(r.body) ?? .Null
+    let missing = v.get_view("found") is .Some(f) && f.as_bool() == .Some(false)
+    if r.status == 404 && missing { return .None }
+    if r.status != 200 { fail server_error(r) }
+    let (.Some(found), .Some(version), .Some(seq_no), .Some(primary_term)) = (text_of(v, "_id"), num_of(v, "_version"), num_of(v, "_seq_no"), num_of(v, "_primary_term")) else {
+        fail Error.BadReply { reason: "not a document" }
+    }
+    let raw = std.bytes.of_str(r.body)
+    .Some(Doc { id: found, source: source_of<T>(raw.view_of())?, version, seq_no, primary_term })
+}
+
+/// The `_source` of a document or a hit. When it's missing, `T` is read from `null`.
+priv fn source_of<T: std.Json>(raw: [u8]) -> T fails { Error } {
+    try {
+        let c = std.json.Cursor.new(raw)
+        if c.opt_field("_source")? is .Some(s) { s.decode<T>()? } else { std.json.decode<T>("null")? }
+    } catch {
+        e => fail Error.BadReply { reason: "a document doesn't fit the type: ${std.text.show(e)}" }
+    }
+}
+
+/// Many writes in one request. Each one succeeds or fails by itself.
+pub struct Bulk {
+    priv text: str = "",
+    priv count: u64 = 0,
+}
+
+pub fn Bulk.new() -> Bulk { Bulk {} }
+
+/// How many writes it has.
+pub fn Bulk.len(b: Bulk) -> u64 { b.count }
+
+/// Its length in bytes. A server refuses a request over 100 MB by default, and around 5 to 15 MB
+/// is a sensible size to send.
+pub fn Bulk.bytes(b: Bulk) -> u64 { b.text.len() }
+
+priv fn push_action(mut b: Bulk, name: str, index: str, id: Option<str>, line: Option<str>) fails { Error } {
+    let _ = one_index(index)?
+    if id is .Some(i) { let _ = one_id(i)? }
+    b.text.push("{\"$name\":{\"_index\":${std.json.encode(index)}")
+    if id is .Some(i) { b.text.push(",\"_id\":${std.json.encode(i)}") }
+    b.text.push("}}\n")
+    if line is .Some(l) {
+        b.text.push(l)
+        b.text.push("\n")
+    }
+    b.count += 1
+}
+
+/// As [[Client.put]].
+pub fn Bulk.put<T: std.Json>(mut b: Bulk, index: str, id: str, doc: T) fails { Error } {
+    push_action(mut b, "index", index, .Some(id.clone()), .Some(std.json.encode<T>(doc)))?
+}
+
+/// As [[Client.add]].
+pub fn Bulk.add<T: std.Json>(mut b: Bulk, index: str, doc: T) fails { Error } {
+    push_action(mut b, "index", index, .None, .Some(std.json.encode<T>(doc)))?
+}
+
+/// As [[Client.create]].
+pub fn Bulk.create<T: std.Json>(mut b: Bulk, index: str, id: str, doc: T) fails { Error } {
+    push_action(mut b, "create", index, .Some(id.clone()), .Some(std.json.encode<T>(doc)))?
+}
+
+/// As [[Client.update]].
+pub fn Bulk.update<T: std.Json>(mut b: Bulk, index: str, id: str, partial: T) fails { Error } {
+    push_action(mut b, "update", index, .Some(id.clone()), .Some("{\"doc\":${std.json.encode<T>(partial)}}"))?
+}
+
+/// As [[Client.delete]].
+pub fn Bulk.delete(mut b: Bulk, index: str, id: str) fails { Error } {
+    push_action(mut b, "delete", index, .Some(id.clone()), .None)?
+}
+
+/// Why one write of a [[Bulk]] failed.
+@derive(Eq, Show)
+pub struct Failure {
+    /// Its place in the [[Bulk]], from 0.
+    pub at: u64,
+    pub id: str,
+    pub status: u16,
+    pub kind: str,
+    pub reason: str,
+}
+
+@derive(Eq, Show)
+pub struct BulkReply {
+    /// One for each write, in order. `None` marks those that failed.
+    pub written: Vec<Option<Written>>,
+    pub failures: Vec<Failure>,
+}
+
+/// Sends the writes. Some may fail while the call succeeds, so look at `failures`. Statuses 429
+/// and 503 there are worth another try after a pause.
+pub fn Client.bulk(c: Client, b: Bulk, refresh: Refresh = .Later) -> BulkReply needs { http.Client } fails { Error } {
+    let reply = BulkReply { written: [], failures: [] }
+    if b.count == 0 { return reply }
+    let r = send(c, .Post, "/_bulk${write_query(.{ refresh })}", b.text, "application/x-ndjson")?
+    if r.status != 200 { fail server_error(r) }
+    let v = parse(r.body)?
+    let .Some(items) = v.get_view("items") else { fail Error.BadReply { reason: "not the result of a bulk" } }
+    if items.len() != b.count { fail Error.BadReply { reason: "sent ${b.count} writes and got ${items.len()} results" } }
+    for at in 0..b.count {
+        // Each one is `{"index": {...}}`, under the name of the action.
+        let item = items.at_view(at)
+        let one = if item is .Some(.Object { values, .. }) && values.len() == 1 { values[0].clone() } else { std.json.Value.Null }
+        let .Some(status) = num_of(one, "status") else { fail Error.BadReply { reason: "a result without a status" } }
+        if status > 999 { fail Error.BadReply { reason: "a result with an impossible status" } }
+        if one.get_view("error") is .Some(e) {
+            reply.written.push(.None)
+            reply.failures.push(Failure {
+                at,
+                id: text_of(one, "_id") ?? "",
+                status: status.to_u16(),
+                kind: text_of(e, "type") ?? "unknown",
+                reason: text_of(e, "reason") ?? "no details",
+            })
+        } else {
+            let .Some(w) = read_written(one) else { fail Error.BadReply { reason: "not the result of a write" } }
+            reply.written.push(.Some(w))
+        }
+    }
+    reply
+}

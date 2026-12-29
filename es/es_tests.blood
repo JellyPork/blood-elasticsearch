@@ -1,0 +1,251 @@
+namespace es
+
+@derive(std.Json, Eq, Show)
+priv struct Item { name: str, price: u64 = 0 }
+
+priv fn local(auth: Auth = .None) -> Client fails { Error } { Client.new("http://db.test:9200/", auth: auth.clone())? }
+
+/// Answers everything with `body`.
+priv fn answer(status: u16, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.clear_routes()
+    http.ClientStubCtrl.set_default_reply(.Some(.Ok { status, body: std.bytes.of_str(body) }))
+}
+
+priv fn last() -> http.ClientRequest needs { http.ClientStubCtrl } {
+    let all = http.ClientStubCtrl.requests()
+    all[all.len() - 1].clone()
+}
+
+priv fn sent_body(r: http.ClientRequest) -> str {
+    match r.body {
+        .Text { data, .. } => data.clone()
+        _ => ""
+    }
+}
+
+priv fn message(r: Result<u64, Error>) -> str { if r is .Err(e) { std.text.show(e) } else { "no error" } }
+
+const WRITTEN: str = r#"{"_index":"i","_id":"1","_version":1,"result":"created","_seq_no":0,"_primary_term":1}"#
+
+test "requests go where they should" {
+    provide { http.Client.Stub(.empty()) } {
+        let c = local()?
+        answer(200, WRITTEN)
+        c.put("shop", "a/b?c", Item { name: "x" })?
+        assert last().url == "http://db.test:9200/shop/_doc/a%2Fb%3Fc?refresh=false"
+        assert last().method == .Put
+        assert sent_body(last()) == r#"{"name":"x","price":0}"#
+        c.put("shop", "..", Item { name: "x" }, refresh: .Wait, routing: .Some("a&b"), if_match: .Some((7, 2)))?
+        assert last().url == "http://db.test:9200/shop/_doc/%2E%2E?refresh=wait_for&routing=a%26b&if_seq_no=7&if_primary_term=2"
+        c.update("shop", "1", Item { name: "y" })?
+        assert sent_body(last()) == r#"{"doc":{"name":"y","price":0}}"#
+        answer(200, r#"{"count":3}"#)
+        assert c.count("a,b*")? == 3
+        assert last().url == "http://db.test:9200/a%2Cb%2A/_count"
+    }
+}
+
+test "credentials" {
+    provide { http.Client.Stub(.empty()) } {
+        answer(200, r#"{"count":3}"#)
+        local(.Basic { user: "ana", password: "p:ñ" })?.count("i")?
+        assert last().headers.get("Authorization") == .Some("Basic YW5hOnA6w7E=")
+        local(.ApiKey { key: "k==" })?.count("i")?
+        assert last().headers.get("Authorization") == .Some("ApiKey k==")
+        local(.Bearer { token: "t" })?.count("i")?
+        assert last().headers.get("Authorization") == .Some("Bearer t")
+        local()?.count("i")?
+        assert last().headers.get("Authorization") == .None
+    }
+}
+
+priv fn refused(url: str, auth: Auth = .None) -> bool {
+    let bad = false
+    let _ = Client.new(url, auth: auth.clone()) catch { e => { bad = std.text.show(e).len() > 0; Client { base: "", auth: .None, timeout: http.ClientTimeout.default(), max_response_bytes: 0 } } }
+    bad
+}
+
+test "addresses and credentials that are refused" {
+    for url in ["", "db", "ftp://db", "http://", "http://ana:secret@db", "http://db/?x=1", "http://db/#x"] { assert refused(url) }
+    assert refused("http://db", .Bearer { token: "a\r\nX: y" })
+    assert refused("http://db", .Basic { user: "a:b", password: "c" })
+    assert !refused("https://db:9243/search")
+}
+
+test "a call for one index never reaches others" {
+    provide { http.Client.Stub(.empty()) } {
+        answer(200, "{}")
+        let c = local()?
+        for name in ["", "*", "_all", "a*", "a,b", "-a", "<a-{now}>", ".", ".."] {
+            let r = try { c.delete_index(name)?; Result<u64, Error>.Ok(0) } catch { e => Result<u64, Error>.Err(e) }
+            assert r is .Err(.BadArgument { .. })
+            let b = Bulk.new()
+            let r2 = try { b.delete(name, "1")?; Result<u64, Error>.Ok(0) } catch { e => Result<u64, Error>.Err(e) }
+            assert r2 is .Err(.BadArgument { .. })
+        }
+        let r = try { c.delete("a", "")?; Result<u64, Error>.Ok(0) } catch { e => Result<u64, Error>.Err(e) }
+        assert r is .Err(.BadArgument { .. })
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+priv fn count_error(status: u16, body: str) -> str needs { http.Client, http.ClientStubCtrl } fails { Error } {
+    answer(status, body)
+    let c = local()?
+    message(try { Result<u64, Error>.Ok(c.count("i")?) } catch { e => Result<u64, Error>.Err(e) })
+}
+
+test "errors say what the server said" {
+    provide { http.Client.Stub(.empty()) } {
+        assert count_error(503, r#"{"error":{"type":"search_phase_execution_exception","reason":"all shards failed","root_cause":[{"type":"x","reason":"no field [a]"}]}}"#)? == "server answered 503: search_phase_execution_exception: all shards failed: no field [a]"
+        assert count_error(404, r#"{"error":{"type":"t","reason":"r","root_cause":[{"type":"t","reason":"r"}]}}"#)? == "server answered 404: t: r"
+        assert count_error(400, r#"{"error":"plain text","status":400}"#)? == "server answered 400: unknown: plain text"
+        assert count_error(502, "<html>Bad gateway</html>")? == "server answered 502: unknown: no details"
+        assert count_error(302, "")? == "server answered 302: unknown: no details"
+        assert count_error(200, "<html>")? == "unexpected answer: not JSON"
+        assert count_error(200, r#"{"count":-1}"#)? == "unexpected answer: no count"
+    }
+}
+
+test "reading and deleting tell a missing document from a missing index" {
+    provide { http.Client.Stub(.empty()) } {
+        let c = local()?
+        answer(404, r#"{"_index":"i","_id":"1","found":false}"#)
+        assert c.get<Item>("i", "1")? is .None
+        answer(404, r#"{"_id":"1","result":"not_found"}"#)
+        assert !c.delete("i", "1")?
+        answer(404, r#"{"error":{"type":"index_not_found_exception","reason":"no such index"},"status":404}"#)
+        let r = try { c.get<Item>("i", "1")?; Result<u64, Error>.Ok(0) } catch { e => Result<u64, Error>.Err(e) }
+        assert r is .Err(.Server { status: 404, .. })
+        r = try { c.delete("i", "1")?; Result<u64, Error>.Ok(0) } catch { e => Result<u64, Error>.Err(e) }
+        assert r is .Err(.Server { status: 404, .. })
+        // Another program at the same address also answers 404.
+        answer(404, "not found")
+        r = try { c.get<Item>("i", "1")?; Result<u64, Error>.Ok(0) } catch { e => Result<u64, Error>.Err(e) }
+        assert r is .Err(.Server { status: 404, .. })
+        r = try { c.delete_index("i")?; Result<u64, Error>.Ok(0) } catch { e => Result<u64, Error>.Err(e) }
+        assert r is .Err(.Server { status: 404, .. })
+    }
+}
+
+test "a bulk is one line for each part" {
+    provide { http.Client.Stub(.empty()) } {
+        let c = local()?
+        let b = Bulk.new()
+        assert c.bulk(b)?.written.len() == 0
+        assert http.ClientStubCtrl.request_count() == 0
+        b.put("i", "a\n\"", Item { name: "l1\nl2" })?
+        b.add("i", Item { name: "x" })?
+        b.delete("i", "z")?
+        answer(200, r#"{"errors":true,"items":[
+            {"index":{"_id":"a","status":201,"_version":1,"result":"created","_seq_no":0,"_primary_term":1}},
+            {"index":{"_id":"q","status":429,"error":{"type":"es_rejected_execution_exception","reason":"queue full"}}},
+            {"delete":{"_id":"z","status":404,"_version":1,"result":"not_found","_seq_no":1,"_primary_term":1}}]}"#)
+        let r = c.bulk(b)?
+        assert sent_body(last()) == "{\"index\":{\"_index\":\"i\",\"_id\":\"a\\n\\\"\"}}\n{\"name\":\"l1\\nl2\",\"price\":0}\n{\"index\":{\"_index\":\"i\"}}\n{\"name\":\"x\",\"price\":0}\n{\"delete\":{\"_index\":\"i\",\"_id\":\"z\"}}\n"
+        assert last().headers.get("Content-Type") == .Some("application/x-ndjson")
+        assert r.failures == [Failure { at: 1, id: "q", status: 429, kind: "es_rejected_execution_exception", reason: "queue full" }]
+        assert r.written[1] is .None
+        assert r.written[2] is .Some(w) && w.outcome == .NotFound
+        answer(200, r#"{"items":[]}"#)
+        let e = try { c.bulk(b)?; Result<u64, Error>.Ok(0) } catch { e => Result<u64, Error>.Err(e) }
+        assert message(e) == "unexpected answer: sent 3 writes and got 0 results"
+    }
+}
+
+test "results of a search" {
+    provide { http.Client.Stub(.empty()) } {
+        let c = local()?
+        answer(200, r#"{"took":4,"timed_out":false,"_shards":{"total":2,"failed":1},"hits":{"total":{"value":10000,"relation":"gte"},"hits":[{"_index":"i","_id":"1","_score":1.5,"_source":{"name":"x","price":3},"sort":[1,"a"],"highlight":{"name":["<em>x</em>"]}}]}}"#)
+        let f = c.search<Item>("i", query: .Some(term("price", 3u64)), fields: .Some(["name"]), exact_total: true)?
+        assert sent_body(last()) == r#"{"query":{"term":{"price":{"value":3}}},"size":10,"_source":["name"],"track_total_hits":true}"#
+        assert f.partial && !f.total_is_exact && f.total == 10000 && f.took_ms == 4
+        assert f.hits[0].source == Item { name: "x", price: 3 } && f.hits[0].score == .Some(1.5)
+        assert f.hits[0].sort.len() == 2 && f.hits[0].highlight is .Some(_)
+        answer(200, r#"{"hits":{"hits":[{"_id":"1","_source":{"price":"no"}}]}}"#)
+        let r = try { c.search<Item>("i")?; Result<u64, Error>.Ok(0) } catch { e => Result<u64, Error>.Err(e) }
+        assert message(r).starts_with("unexpected answer: a document doesn't fit the type")
+    }
+}
+
+priv fn first_then_hole(c: Client) needs { http.Client, http.ClientStubCtrl } fails { Error } {
+    let s = c.scan<Item>("i")?
+    defer s.close()
+    assert last().url == "http://db.test:9200/i/_search?scroll=1m"
+    assert sent_body(last()) == r#"{"size":1000,"sort":["_doc"]}"#
+    let one = s.next()?
+    assert one is .Some(_)
+    answer(200, r#"{"_scroll_id":"s2","_shards":{"failed":1},"hits":{"hits":[]}}"#)
+    let _ = s.next()?
+}
+
+test "a scan frees the server when it fails" {
+    provide { http.Client.Stub(.empty()) } {
+        let c = local()?
+        answer(200, r#"{"_scroll_id":"s1","_shards":{"failed":0},"hits":{"hits":[{"_id":"1","_source":{"name":"x"}}]}}"#)
+        let r = try { first_then_hole(c)?; Result<u64, Error>.Ok(0) } catch { e => Result<u64, Error>.Err(e) }
+        assert message(r) == "unexpected answer: part of the index didn't answer"
+        assert last().method == .Delete
+        r = try { c.scan<Item>("i")?.close(); Result<u64, Error>.Ok(0) } catch { e => Result<u64, Error>.Err(e) }
+        assert r is .Err(.BadReply { .. })
+        assert last().method == .Delete && sent_body(last()) == r#"{"scroll_id":"s2"}"#
+    }
+}
+
+test "queries" {
+    assert range("d", gte: .Some(json("2026-01-01")), lt: .Some(json("2027-01-01"))).encode() == r#"{"range":{"d":{"gte":"2026-01-01","lt":"2027-01-01"}}}"#
+    assert Bool { filter: [exists("a")], should: [phrase("t", "a \"b\"")] }.query().encode() == r#"{"bool":{"filter":[{"exists":{"field":"a"}}],"should":[{"match_phrase":{"t":"a \"b\""}}]}}"#
+    assert terms("t", ["a", "b"]).encode() == r#"{"terms":{"t":["a","b"]}}"#
+    assert desc("d").encode() == r#"{"d":{"order":"desc"}}"#
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Book { title: str, year: u64 }
+
+priv fn readme(es_url: str, key: str) -> Vec<str> needs { http.Client } fails { Error } {
+    let c = es.Client.new(es_url, auth: .ApiKey { key: key.clone() })?
+    c.put("books", "dune", Book { title: "Dune", year: 1965 }, refresh: .Wait)?
+    let query = es.Bool {
+        must: [es.match_text("title", "dune")],
+        filter: [es.range("year", gte: .Some(es.json(1960u64)))],
+    }.query()
+    let found = c.search<Book>("books", query: .Some(query), size: 20)?
+    let titles: Vec<str> = []
+    for hit in found.hits { titles.push(hit.source.title.clone()) }
+    titles
+}
+
+test "the README example" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_put("/books/_doc/dune", 201, WRITTEN)
+        http.ClientStubCtrl.on_post("/books/_search", 200, r#"{"hits":{"hits":[{"_id":"dune","_source":{"title":"Dune","year":1965}}]}}"#)
+        assert readme("http://db.test", "k")? == ["Dune"]
+    }
+}
+
+/// Pieces of real answers in any order, so that most of them are nearly right.
+priv fn noise(mut t: std.Tape) -> str {
+    let parts = ["{", "}", "[", "]", ",", ":", "\"hits\"", "\"_source\"", "\"items\"", "\"error\"", "\"status\"", "\"total\"", "\"value\"", "\"index\"", "\"root_cause\"", "\"_id\"", "-1", "1e400", "99999999999999999999", "null", "true", "\"x\"", "{\"hits\":{\"hits\":[", "{\"items\":[{\"index\":{\"status\":", "ñ", "\\"]
+    let s = ""
+    for _ in 0u64..t.pick(15) { s.push(parts[t.pick(parts.len())]) }
+    s
+}
+
+@tag("property")
+test "no answer stops the program" (seed: u64, mut t: std.Tape) {
+    let status = [200u16, 404, 500][t.pick(3)]
+    let body = noise(mut t)
+    provide { http.Client.Stub(.empty()) } {
+        answer(status, body)
+        let c = local()?
+        let b = Bulk.new()
+        b.add("i", Item { name: "x" })?
+        let _ = try { c.search<Item>("i")?; 0u64 } catch { e => std.text.show(e).len() }
+        let _ = try { c.search<std.json.Value>("i")?; 0u64 } catch { e => std.text.show(e).len() }
+        let _ = try { c.get<Item>("i", "1")?; 0u64 } catch { e => std.text.show(e).len() }
+        let _ = try { c.delete("i", "1")?; 0u64 } catch { e => std.text.show(e).len() }
+        let _ = try { c.bulk(b)?; 0u64 } catch { e => std.text.show(e).len() }
+        let _ = try { c.info()?; 0u64 } catch { e => std.text.show(e).len() }
+        let _ = try { c.scan<Item>("i")?.close(); 0u64 } catch { e => std.text.show(e).len() }
+    }
+}

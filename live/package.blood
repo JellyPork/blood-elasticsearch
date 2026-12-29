@@ -1,0 +1,9 @@
+Package {
+    name: "es_live"
+    entry: "es_live.main"
+    deps: [
+        Dep { name: "es", source: .Path { path: "../es" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+}
