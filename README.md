@@ -4,6 +4,28 @@ A client for [Elasticsearch](https://www.elastic.co/elasticsearch) and [OpenSear
 
 This is experimental, and Blood is pre-alpha. HTTPS goes through Blood's own TLS, which nobody has audited. This is an independent project, with no relation to Elastic or the OpenSearch project.
 
+## Install
+
+Your program needs this package and Blood's own `http`, and Blood wants your approval for what each
+package may do. Add this to your root `package.blood`, or put the `grants` in `workspace.blood` if you have one:
+
+```blood
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+```
+
+Then:
+
+```sh
+blood pkg add http --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg add github:JellyPork/blood-elasticsearch@v0.1.0 --path es --caps Clock,Fs,Net,Process,Random,Scheduler
+blood pkg lock
+```
+
 ## Use
 
 ```blood
