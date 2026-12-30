@@ -1,5 +1,7 @@
 # es
 
+[![BloodPkg](https://bloodpkg.org/badge/jellypork/blood-elasticsearch.svg)](https://bloodpkg.org/pkg/jellypork/blood-elasticsearch/)
+
 A client for [Elasticsearch](https://www.elastic.co/elasticsearch) and [OpenSearch](https://opensearch.org) in [Blood](https://github.com/anomalyco/blood). It stores documents, one by one or in bulk, searches them with typed results, and reads whole indexes page by page.
 
 This is experimental, and Blood is pre-alpha. HTTPS goes through Blood's own TLS, which nobody has audited. This is an independent project, with no relation to Elastic or the OpenSearch project.
